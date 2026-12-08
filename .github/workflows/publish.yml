@@ -14,6 +14,9 @@ on:
       notes:
         required: true
         description: Release notes
+      signed_manifest:
+        required: true
+        description: Complete JSON signed locally with the offline owner key
 permissions:
   contents: write
 concurrency:
@@ -29,6 +32,10 @@ jobs:
       EXPECTED_HASH: ${{ inputs.sha256 }}
       RELEASE_NOTES: ${{ inputs.notes }}
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
       - name: Download and validate the one installer
         shell: pwsh
         run: |
@@ -47,6 +54,15 @@ jobs:
           $exe="Monilet-Setup-$env:RELEASE_VERSION.exe"
           if((Get-FileHash $exe -Algorithm SHA256).Hash -ne $env:EXPECTED_HASH){throw 'Installer hash mismatch'}
           if([Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe)).FileVersion -ne $env:RELEASE_VERSION){throw 'Installer version mismatch'}
+      - name: Verify the signed manifest before publishing anything
+        shell: pwsh
+        run: |
+          $event=Get-Content -Raw $env:GITHUB_EVENT_PATH|ConvertFrom-Json
+          [IO.File]::WriteAllText((Join-Path $pwd 'signed-manifest.json'),[string]$event.inputs.signed_manifest,[Text.UTF8Encoding]::new($false))
+          $signed=Get-Content signed-manifest.json -Raw|ConvertFrom-Json
+          if(!$signed.available -or $signed.version -ne $env:RELEASE_VERSION -or $signed.sha256 -ne $env:EXPECTED_HASH -or $signed.notes -cne $env:RELEASE_NOTES -or $signed.downloadUrl -cne "https://github.com/iffert23/Monilet/releases/download/v$env:RELEASE_VERSION/Monilet-Setup-$env:RELEASE_VERSION.exe"){throw 'Signed release identity differs from the requested publication'}
+          dotnet run --project tools/UpdateVerifier/UpdateVerifier.csproj -- signed-manifest.json tools/monilet-windows-update-keys.json "Monilet-Setup-$env:RELEASE_VERSION.exe"
+          if($LASTEXITCODE){throw 'Missing, modified or untrusted owner signature'}
       - name: Publish installer and update information
         shell: pwsh
         run: |
@@ -59,16 +75,16 @@ jobs:
           if($LASTEXITCODE){throw 'Release publication failed'}
           # Legacy installed apps only accept the former repository URL prefix.
           # GitHub redirects this alias to the renamed repository; keep it reserved.
-          $newManifest=@{available=$true;version=$version;downloadUrl="https://github.com/$env:GITHUB_REPOSITORY/releases/download/$tag/$exe";sha256=$env:EXPECTED_HASH.ToLowerInvariant();notes=$env:RELEASE_NOTES}
-          $legacyManifest=$newManifest.Clone()
-          $legacyManifest.downloadUrl="https://github.com/iffert23/Pay-Tick/releases/download/$tag/$exe"
+          $signedJson=[IO.File]::ReadAllText((Join-Path $pwd 'signed-manifest.json'))
+          $newManifest=$signedJson|ConvertFrom-Json
+          $legacyManifest=@{available=$true;version=$newManifest.version;sha256=$newManifest.sha256;notes=$newManifest.notes;downloadUrl="https://github.com/iffert23/Pay-Tick/releases/download/$tag/$exe"}
           $head=gh api "repos/$env:GITHUB_REPOSITORY/git/ref/heads/main"|ConvertFrom-Json
           if($LASTEXITCODE){throw 'Cannot read distribution head'}
           $commit=gh api "repos/$env:GITHUB_REPOSITORY/git/commits/$($head.object.sha)"|ConvertFrom-Json
           if($LASTEXITCODE){throw 'Cannot read distribution tree'}
           $entries=@()
-          foreach($entry in @(@{path='windows-latest.json';manifest=$legacyManifest},@{path='monilet-windows-latest.json';manifest=$newManifest})){
-            $entries+=@{path=$entry.path;mode='100644';type='blob';content=($entry.manifest|ConvertTo-Json)}
+          foreach($entry in @(@{path='windows-latest.json';content=($legacyManifest|ConvertTo-Json)},@{path='monilet-windows-latest.json';content=$signedJson})){
+            $entries+=@{path=$entry.path;mode='100644';type='blob';content=$entry.content}
           }
           @{base_tree=$commit.tree.sha;tree=$entries}|ConvertTo-Json -Depth 8|Set-Content tree-request.json -Encoding utf8
           $tree=gh api "repos/$env:GITHUB_REPOSITORY/git/trees" --method POST --input tree-request.json|ConvertFrom-Json
